@@ -3,18 +3,14 @@
 #include <EEPROM.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
+#include <ESPmDNS.h> // Tambahkan library mDNS
 
-// --- Inisialisasi Web Server ---
 WebServer server(80);
-
-// --- Konfigurasi NTP ---
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600 * 7); // GMT+7 (WIB)
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600 * 7);
 
-// --- Konfigurasi EEPROM ---
 #define EEPROM_SIZE 512
 
-// --- Struktur Data Alarm ---
 struct Alarm {
   int id;
   char time[6];
@@ -26,7 +22,6 @@ const int MAX_ALARMS = 20;
 Alarm alarms[MAX_ALARMS];
 int alarmCount = 0;
 
-// --- Struktur Kredensial WiFi ---
 struct WifiCredentials {
   uint32_t magic_number;
   char ssid[33];
@@ -35,7 +30,6 @@ struct WifiCredentials {
 const int WIFI_CREDS_ADDR = 400;
 const uint32_t MAGIC_NUMBER = 0xDEADBEEF;
 
-// --- Fungsi untuk mengelola EEPROM Alarm ---
 void saveAlarmsToEEPROM() {
   EEPROM.put(0, alarmCount);
   for (int i = 0; i < alarmCount; ++i) {
@@ -43,6 +37,7 @@ void saveAlarmsToEEPROM() {
   }
   EEPROM.commit();
 }
+
 void loadAlarmsFromEEPROM() {
   EEPROM.get(0, alarmCount);
   if (alarmCount < 0 || alarmCount > MAX_ALARMS) { alarmCount = 0; }
@@ -51,11 +46,11 @@ void loadAlarmsFromEEPROM() {
   }
 }
 
-// --- Fungsi EEPROM WiFi ---
 void saveWifiCredentials(const WifiCredentials& creds) {
   EEPROM.put(WIFI_CREDS_ADDR, creds);
   EEPROM.commit();
 }
+
 bool loadWifiCredentials(WifiCredentials& creds) {
   Serial.println("Membaca kredensial dari EEPROM...");
   EEPROM.get(WIFI_CREDS_ADDR, creds);
@@ -68,11 +63,6 @@ bool loadWifiCredentials(WifiCredentials& creds) {
   return true;
 }
 
-// --- Forward declaration untuk handler ---
-void handleRoot(); void handleWifiPage(); void handleSaveWifi(); void handleEraseWifi(); void handleRestart();
-void handleTime(); void handleAdd(); void handleEdit(); void handleDelete(); void handleNotFound();
-
-// --- Fungsi CSS Bersama ---
 String getCommonCSS() {
   return R"rawliteral(
   <style>
@@ -105,7 +95,6 @@ String getCommonCSS() {
   )rawliteral";
 }
 
-// --- Halaman WiFi dengan Tombol Terpisah ---
 String buildWifiPage() {
     WifiCredentials creds;
     loadWifiCredentials(creds);
@@ -119,11 +108,10 @@ String buildWifiPage() {
       .action-buttons { margin-top: 20px; display: grid; gap: 10px; }
     </style>
     </head><body><div class="container">
-    <h1>Pengaturan WiFi</h1>
-    )rawliteral";
+    <h1>Pengaturan WiFi</h1>)rawliteral";
 
     if (server.hasArg("saved")) {
-      html += "<div class='message'>Konfigurasi WiFi berhasil disimpan. Restart ESP32 untuk menerapkan perubahan.</div>";
+      html += "<div class='message'>Konfigurasi WiFi berhasil disimpan.</div>";
     }
 
     html += R"rawliteral(
@@ -153,22 +141,33 @@ String buildWifiPage() {
             </div>
         </form>
     </div>
-    
     <div class="card action-buttons">
         <h2>Aksi Lainnya</h2>
-        <a href="/restart" class="button button-primary" onclick="return confirm('Anda yakin ingin me-restart ESP32?')">Restart ESP32 untuk Terapkan Perubahan</a>
-        <a href="/erase" class="button button-danger" onclick="return confirm('Anda yakin ingin menghapus Konfigurasi WiFi Tersimpan? Perangkat akan restart.')">Hapus Konfigurasi Tersimpan</a>
+        <button type="button" id="restartBtn" class="button button-primary">Restart ESP32 untuk Terapkan Perubahan</button>
+        <button type="button" id="eraseBtn" class="button button-danger">Hapus Konfigurasi Tersimpan</button>
     </div>
-
     <div style="text-align: center; margin-top: 20px;">
       <a href="/" class="button-secondary">Kembali ke Alarm</a>
     </div>
     </div>
+    <script>
+      document.getElementById('restartBtn').addEventListener('click', function() {
+        if (confirm('Anda yakin ingin me-restart ESP32? Perubahan yang belum disimpan akan hilang.')) {
+          document.body.innerHTML = '<div class="container"><h1>Merestart...</h1><p>Perangkat sedang dimulai ulang.</p></div>';
+          fetch('/restart', { method: 'POST' });
+        }
+      });
+      document.getElementById('eraseBtn').addEventListener('click', function() {
+        if (confirm('PERINGATAN: Anda yakin ingin MENGHAPUS SEMUA konfigurasi WiFi yang tersimpan? Perangkat akan restart.')) {
+          document.body.innerHTML = '<div class="container"><h1>Menghapus Konfigurasi...</h1><p>Perangkat sedang direset dan akan dimulai ulang.</p></div>';
+          fetch('/erase', { method: 'POST' });
+        }
+      });
+    </script>
     </body></html>)rawliteral";
     return html;
 }
 
-// --- Halaman Utama (tidak berubah) ---
 String buildHtmlPage() {
     String html = R"rawliteral(
 <!DOCTYPE HTML><html><head><title>Alarm Sekolah</title><meta name="viewport" content="width=device-width, initial-scale=1">)rawliteral";
@@ -245,7 +244,48 @@ String buildHtmlPage() {
     html += tableRows;
     html += R"rawliteral(
         </tbody></table></div></div>
-    <script>
+    <script>)rawliteral";
+
+    html += "const serverAlarms = [";
+    for (int i = 0; i < alarmCount; i++) {
+        if (alarms[i].active) {
+            html += "{time:\"" + String(alarms[i].time) + "\",days:[";
+            for (int j = 0; j < 7; j++) {
+                html += String(alarms[i].days[j]);
+                if (j < 6) html += ",";
+            }
+            html += "]}";
+            if (i < alarmCount - 1) {
+                html += ",";
+            }
+        }
+    }
+    html += "];";
+
+    html += R"rawliteral(
+      let lastTriggeredKey = '';
+      function checkClientAlarms() {
+        const now = new Date();
+        const hours = String(now.getHours()).padStart(2, '0');
+        const minutes = String(now.getMinutes()).padStart(2, '0');
+        const currentTime = `${hours}:${minutes}`;
+        const currentDay = (now.getDay() + 6) % 7; 
+        const currentKey = `${currentTime}-${currentDay}`;
+        for (const alarm of serverAlarms) {
+          if (alarm.time === currentTime && alarm.days[currentDay]) {
+            if (currentKey !== lastTriggeredKey) {
+              alert(`Alarm pukul ${alarm.time} nyala!`);
+              lastTriggeredKey = currentKey;
+            }
+            break;
+          }
+        }
+        if (lastTriggeredKey.split('-')[0] !== currentTime) {
+            lastTriggeredKey = '';
+        }
+      }
+      setInterval(checkClientAlarms, 1000);
+
       function updateClock() { fetch('/time').then(response => response.text()).then(data => { if(data) document.getElementById('clock').innerText = data; }).catch(err => console.log('Gagal update jam')); }
       setInterval(updateClock, 1000);
       function editAlarm(id, time, days, sound) {
@@ -269,7 +309,6 @@ String buildHtmlPage() {
     return html;
 }
 
-// --- Definisi Handler ---
 void handleRoot() { server.send(200, "text/html", buildHtmlPage()); }
 void handleWifiPage() { server.send(200, "text/html", buildWifiPage()); }
 void handleTime() {
@@ -278,20 +317,15 @@ void handleTime() {
     server.send(200, "text/plain", timeClient.getFormattedTime());
   } else { server.send(200, "text/plain", "Mode Setup"); }
 }
-
-// PERUBAHAN: Handler ini sekarang HANYA MENYIMPAN, tidak me-restart
 void handleSaveWifi() {
-  Serial.println("\n[HTTP] Menerima permintaan untuk menyimpan kredensial WiFi baru...");
+  Serial.println("\n[HTTP] Menerima permintaan untuk menyimpan kredensial WiFi...");
   if (server.hasArg("ssid")) {
     WifiCredentials creds;
-    loadWifiCredentials(creds); // Muat dulu data lama
+    loadWifiCredentials(creds); 
     
-    // Timpa dengan data baru dari form
     creds.magic_number = MAGIC_NUMBER;
     strncpy(creds.ssid, server.arg("ssid").c_str(), sizeof(creds.ssid));
-    
-    // Hanya perbarui password jika diisi, jika tidak, pertahankan yang lama
-    if (String(server.arg("password")).length() > 0) {
+    if (String(server.arg("password")).length() > 0 || strlen(creds.ssid) != strlen(server.arg("ssid").c_str())) {
       strncpy(creds.password, server.arg("password").c_str(), sizeof(creds.password));
     }
     
@@ -300,19 +334,16 @@ void handleSaveWifi() {
     saveWifiCredentials(creds);
     Serial.println("Kredensial disimpan.");
     
-    // Redirect kembali ke halaman wifi dengan pesan sukses
     server.sendHeader("Location", "/wifi?saved=1");
     server.send(302, "text/plain", "Found");
   } else { 
     server.send(400, "text/plain", "Bad Request"); 
   }
 }
-
-// FITUR BARU: Handler untuk menghapus EEPROM
 void handleEraseWifi() {
   Serial.println("\n[HTTP] Menerima permintaan untuk MENGHAPUS kredensial WiFi...");
-  server.send(200, "text/html", "<html><body><h1>Menghapus...</h1><p>Konfigurasi WiFi sedang dihapus. ESP32 akan restart.</p></body></html>");
-  delay(1000);
+  server.send(200, "text/plain", "ERASING");
+  delay(100);
 
   for (int i = 0; i < sizeof(WifiCredentials); i++) {
     EEPROM.write(WIFI_CREDS_ADDR + i, 0);
@@ -322,109 +353,12 @@ void handleEraseWifi() {
   delay(1000);
   ESP.restart();
 }
-
-// FITUR BARU: Handler untuk me-restart ESP
 void handleRestart() {
   Serial.println("\n[HTTP] Menerima permintaan untuk RESTART...");
-  server.send(200, "text/html", "<html><body><h1>OK</h1><p>Merestart ESP32...</p></body></html>");
-  delay(1000);
+  server.send(200, "text/plain", "RESTARTING");
+  delay(100);
   ESP.restart();
 }
-
-// void handleAdd() { /* ... kode sama ... */ }
-// void handleEdit() { /* ... kode sama ... */ }
-// void handleDelete() { /* ... kode sama ... */ }
-// void handleNotFound(){ /* ... kode sama ... */ }
-
-// --- Fungsi setup() ---
-void setup() {
-  Serial.begin(115200);
-  Serial.println("\n\n--- MEMULAI ESP32 ALARM SEKOLAH ---");
-
-  if (!EEPROM.begin(EEPROM_SIZE)) { Serial.println("KRITIS: Gagal menginisialisasi EEPROM!"); return; }
-  
-  WiFi.mode(WIFI_OFF); delay(100);
-
-  WifiCredentials creds;
-  bool credsValid = loadWifiCredentials(creds);
-  bool connected = false;
-
-  if (credsValid) {
-    Serial.println("--- Mencoba Koneksi dengan Kredensial Tersimpan ---");
-    Serial.print("  -> SSID: ["); Serial.print(creds.ssid); Serial.println("]");
-    // Jangan print password asli demi keamanan, cukup konfirmasi panjangnya
-    Serial.print("  -> Password tersimpan dengan panjang: "); Serial.println(strlen(creds.password));
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(creds.ssid, creds.password);
-    
-    Serial.print("Menunggu koneksi");
-    int connect_timeout = 20; // Coba selama 10 detik
-    while (WiFi.status() != WL_CONNECTED && connect_timeout > 0) {
-      Serial.print("."); delay(500); connect_timeout--;
-    }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      connected = true;
-    }
-  }
-
-  if (connected) {
-    Serial.println("\n>>> KONEKSI BERHASIL! <<<");
-    Serial.print("Alamat IP: "); Serial.println(WiFi.localIP());
-    timeClient.begin();
-  } else {
-    Serial.println("\n>>> KONEKSI GAGAL atau TIDAK ADA KREDENSIAL! <<<");
-    Serial.println("Memulai Mode Access Point (AP)...");
-    WiFi.mode(WIFI_AP);
-    IPAddress apIP(192, 168, 4, 1);
-    WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
-    WiFi.softAP("AlarmSekolah-Setup");
-    Serial.print("Hubungkan ke WiFi 'AlarmSekolah-Setup' dan buka IP: ");
-    Serial.println(WiFi.softAPIP());
-  }
-
-  loadAlarmsFromEEPROM();
-  Serial.println("Data alarm dimuat.");
-  
-  // Daftarkan semua handler
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/wifi", HTTP_GET, handleWifiPage);
-  server.on("/time", HTTP_GET, handleTime);
-  server.on("/savewifi", HTTP_POST, handleSaveWifi);
-  server.on("/erase", HTTP_GET, handleEraseWifi);
-  server.on("/restart", HTTP_GET, handleRestart); // Rute baru untuk restart
-  server.on("/add", HTTP_POST, handleAdd);
-  server.on("/edit", HTTP_POST, handleEdit);
-  server.on("/delete", HTTP_GET, handleDelete);
-  server.onNotFound(handleNotFound);
-
-  server.begin();
-  Serial.println("HTTP server dimulai.");
-}
-
-void loop() {
-  server.handleClient();
-  if (WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED) {
-    static int lastMinute = -1;
-    timeClient.update();
-    if (timeClient.getMinutes() != lastMinute) {
-      lastMinute = timeClient.getMinutes();
-      int currentDay = (timeClient.getDay() + 6) % 7; 
-      String currentTime = timeClient.getFormattedTime().substring(0, 5);
-      for (int i = 0; i < alarmCount; ++i) {
-        if (alarms[i].active && alarms[i].days[currentDay] && currentTime == String(alarms[i].time)) {
-          Serial.print("[ALARM] Waktu: "); Serial.print(alarms[i].time);
-          Serial.print(", Hari: "); Serial.print(currentDay);
-          Serial.print(", Mainkan nada nomor: "); Serial.println(alarms[i].soundFile);
-        }
-      }
-    }
-  }
-}
-
-// Definisi fungsi handler alarm (diletakkan di bawah agar tidak mengganggu alur baca utama)
 void handleAdd() {
   if (alarmCount < MAX_ALARMS && server.hasArg("time") && server.hasArg("sound") && server.hasArg("day")) {
     int nextId = (alarmCount == 0) ? 1 : alarms[alarmCount - 1].id + 1;
@@ -465,3 +399,94 @@ void handleDelete() {
   server.sendHeader("Location", "/"); server.send(302, "text/plain", "");
 }
 void handleNotFound(){ server.send(404, "text/plain", "404: Not found"); }
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n\n--- MEMULAI ESP32 ALARM SEKOLAH ---");
+
+  if (!EEPROM.begin(EEPROM_SIZE)) { Serial.println("KRITIS: Gagal menginisialisasi EEPROM!"); return; }
+  
+  WiFi.mode(WIFI_OFF); delay(100);
+
+  WifiCredentials creds;
+  bool credsValid = loadWifiCredentials(creds);
+  bool connected = false;
+
+  if (credsValid) {
+    Serial.println("--- Mencoba Koneksi dengan Kredensial Tersimpan ---");
+    Serial.print("  -> SSID: ["); Serial.print(creds.ssid); Serial.println("]");
+    Serial.print("  -> Password tersimpan dengan panjang: "); Serial.println(strlen(creds.password));
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(creds.ssid, creds.password);
+    
+    Serial.print("Menunggu koneksi");
+    int connect_timeout = 20;
+    while (WiFi.status() != WL_CONNECTED && connect_timeout > 0) {
+      Serial.print("."); delay(500); connect_timeout--;
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+      connected = true;
+    }
+  }
+
+  if (connected) {
+    Serial.println("\n>>> KONEKSI BERHASIL! <<<");
+    Serial.print("Alamat IP: "); Serial.println(WiFi.localIP());
+    timeClient.begin();
+    if (MDNS.begin("alarm")) {
+      Serial.println("MDNS responder dimulai. Akses di http://alarm.local");
+    }
+  } else {
+    Serial.println("\n>>> KONEKSI GAGAL atau TIDAK ADA KREDENSIAL! <<<");
+    Serial.println("Memulai Mode Access Point (AP)...");
+    WiFi.mode(WIFI_AP);
+    IPAddress apIP(192, 168, 4, 1);
+    WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+    WiFi.softAP("AlarmSekolah-Setup");
+    Serial.print("Hubungkan ke WiFi 'AlarmSekolah-Setup' dan buka IP atau http://alarm.local\nAlamat IP AP: ");
+    Serial.println(WiFi.softAPIP());
+    if (MDNS.begin("alarm")) {
+      Serial.println("MDNS responder dimulai.");
+    }
+  }
+
+  loadAlarmsFromEEPROM();
+  Serial.println("Data alarm dimuat.");
+  
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/wifi", HTTP_GET, handleWifiPage);
+  server.on("/time", HTTP_GET, handleTime);
+  server.on("/savewifi", HTTP_POST, handleSaveWifi);
+  server.on("/erase", HTTP_POST, handleEraseWifi);
+  server.on("/restart", HTTP_POST, handleRestart);
+  server.on("/add", HTTP_POST, handleAdd);
+  server.on("/edit", HTTP_POST, handleEdit);
+  server.on("/delete", HTTP_GET, handleDelete);
+  server.onNotFound(handleNotFound);
+
+  server.begin();
+  Serial.println("HTTP server dimulai.");
+}
+
+void loop() {
+  server.handleClient();
+  if (WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED) {
+    static int lastMinute = -1;
+    timeClient.update();
+    if (timeClient.getMinutes() != lastMinute) {
+      lastMinute = timeClient.getMinutes();
+      int currentDay = (timeClient.getDay() + 6) % 7; 
+      String currentTime = timeClient.getFormattedTime().substring(0, 5);
+      for (int i = 0; i < alarmCount; ++i) {
+        if (alarms[i].active && alarms[i].days[currentDay] && currentTime == String(alarms[i].time)) {
+          Serial.print("[ALARM SERVER] Waktu: "); Serial.print(alarms[i].time);
+          Serial.print(", Hari: "); Serial.print(currentDay);
+          Serial.print(", Mainkan nada nomor: "); Serial.println(alarms[i].soundFile);
+        }
+      }
+    }
+  }
+}
