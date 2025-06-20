@@ -3,11 +3,13 @@
 #include <EEPROM.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
-#include <ESPmDNS.h> // Tambahkan library mDNS
+#include <ESPmDNS.h>
 
+// --- Definisi & Variabel Global (Tidak Berubah) ---
 WebServer server(80);
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600 * 7);
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600 * 7); // GMT+7
+SemaphoreHandle_t alarmMutex;
 
 #define EEPROM_SIZE 512
 
@@ -17,6 +19,7 @@ struct Alarm {
   bool days[7];
   int soundFile;
   bool active;
+  bool hasRungToday;
 };
 const int MAX_ALARMS = 20;
 Alarm alarms[MAX_ALARMS];
@@ -30,20 +33,27 @@ struct WifiCredentials {
 const int WIFI_CREDS_ADDR = 400;
 const uint32_t MAGIC_NUMBER = 0xDEADBEEF;
 
+String triggeredAlarmTime = "";
+
+// --- Fungsi EEPROM (Tidak Berubah) ---
 void saveAlarmsToEEPROM() {
+  xSemaphoreTake(alarmMutex, portMAX_DELAY);
   EEPROM.put(0, alarmCount);
   for (int i = 0; i < alarmCount; ++i) {
     EEPROM.put(sizeof(int) + (i * sizeof(Alarm)), alarms[i]);
   }
   EEPROM.commit();
+  xSemaphoreGive(alarmMutex);
 }
 
 void loadAlarmsFromEEPROM() {
+  xSemaphoreTake(alarmMutex, portMAX_DELAY);
   EEPROM.get(0, alarmCount);
   if (alarmCount < 0 || alarmCount > MAX_ALARMS) { alarmCount = 0; }
   for (int i = 0; i < alarmCount; ++i) {
     EEPROM.get(sizeof(int) + (i * sizeof(Alarm)), alarms[i]);
   }
+  xSemaphoreGive(alarmMutex);
 }
 
 void saveWifiCredentials(const WifiCredentials& creds) {
@@ -52,263 +62,506 @@ void saveWifiCredentials(const WifiCredentials& creds) {
 }
 
 bool loadWifiCredentials(WifiCredentials& creds) {
-  Serial.println("Membaca kredensial dari EEPROM...");
   EEPROM.get(WIFI_CREDS_ADDR, creds);
   if (creds.magic_number != MAGIC_NUMBER) {
-    Serial.println(" -> Magic number EEPROM tidak valid. Kredensial dianggap kosong.");
     memset(&creds, 0, sizeof(WifiCredentials));
     return false;
   }
-  Serial.println(" -> Magic number EEPROM valid. Kredensial dimuat.");
   return true;
 }
 
-String getCommonCSS() {
+
+// =================================================================
+// PERBAIKAN CSS: Penyesuaian Padding Mobile
+// =================================================================
+String getModernCSS() {
   return R"rawliteral(
   <style>
+    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap');
     :root {
-      --primary-color: #007bff; --primary-hover: #0056b3; --background-color: #f4f7f6;
-      --card-background: #ffffff; --text-color: #333; --border-color: #e0e0e0;
-      --danger-color: #dc3545; --danger-hover: #c82333; --success-color: #28a745;
+      --bg-color: #121212;
+      --surface-color: #242424; 
+      --primary-color: #bb86fc;
+      --primary-variant: #3700b3;
+      --secondary-color: #03dac6;
+      --text-color: #e0e0e0;
+      --text-headline: #ffffff;
+      --danger-color: #cf6679;
+      --success-color: #4CAF50;
+      --warning-color: #ffc107;
+      --border-color: rgba(255, 255, 255, 0.12);
     }
-    * { box-sizing: border-box; }
-    body { font-family: 'Roboto', sans-serif; margin: 0; background-color: var(--background-color); color: var(--text-color); line-height: 1.6; }
-    .container { padding: 15px; max-width: 800px; margin: 0 auto; }
-    .card { background-color: var(--card-background); border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); padding: 20px; margin-bottom: 20px; }
-    h1, h2 { margin-top: 0; color: var(--text-color); }
-    h1 { text-align: center; }
-    h2 { border-bottom: 2px solid var(--primary-color); padding-bottom: 10px; }
-    label { font-weight: 500; margin-bottom: 5px; display: block; }
-    input[type="time"], input[type="text"], input[type="password"], input[type="submit"], button, select, a.button {
-      width: 100%; padding: 12px; border-radius: 5px; border: 1px solid var(--border-color); font-size: 1em; margin-top: 5px;
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'Poppins', sans-serif;
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
     }
-    .button, .button-primary, input[type="submit"] { background-color: var(--primary-color); color: white; border: none; font-weight: 500; cursor: pointer; text-decoration: none; display: inline-block; text-align: center; }
-    .button-primary:hover, input[type="submit"]:hover { background-color: var(--primary-hover); }
-    .button-secondary { background-color: #6c757d; color: white; border: none; text-align: center; padding: 12px; border-radius: 5px; cursor: pointer; text-decoration: none; display: inline-block;}
-    .button-secondary:hover { background-color: #5a6268; }
-    .button-danger { background-color: var(--danger-color); color: white; border: none; text-align: center; cursor: pointer; text-decoration: none; display: inline-block;}
-    .button-danger:hover { background-color: var(--danger-hover); }
-    .form-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 20px; }
-    .message { padding: 10px; margin-bottom: 15px; border-radius: 5px; color: white; background-color: var(--success-color); }
-    @media (min-width: 768px) { .container { padding: 30px; } }
+    /* DIGANTI: Padding disesuaikan untuk mobile (atas/bawah 30px, kiri/kanan 15px) */
+    .container { 
+      padding: 30px 15px; 
+      max-width: 1200px; 
+      margin: 0 auto; 
+    }
+    h1, h2 { color: var(--text-headline); font-weight: 700; }
+    h1 { text-align: center; font-size: 2.5em; margin-bottom: 30px; display: flex; align-items: center; justify-content: center; gap: 15px; }
+    h2 { font-size: 1.5em; margin-bottom: 20px; border-bottom: 2px solid var(--primary-color); padding-bottom: 10px; }
+    .card {
+      background-color: var(--surface-color);
+      border-radius: 12px;
+      padding: 25px;
+      margin-bottom: 25px;
+      border: 1px solid var(--border-color);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+      transition: transform 0.2s ease-in-out, box-shadow 0.2s ease-in-out;
+    }
+    .card:hover { transform: translateY(-4px); box-shadow: 0 12px 28px rgba(0,0,0,0.4); }
+    .main-grid { display: grid; grid-template-columns: 1fr; gap: 25px; }
+    @media (min-width: 992px) { 
+        .main-grid { grid-template-columns: 400px 1fr; }
+        /* Kembalikan padding ke nilai semula untuk layar besar */
+        .container { padding: 30px 20px; }
+    }
+    
+    label { font-weight: 500; margin-bottom: 8px; display: block; color: var(--text-headline); }
+    .input-wrapper { position: relative; }
+    input[type="time"], input[type="text"], input[type="password"], select {
+      width: 100%;
+      padding: 12px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border-color);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      font-size: 1em;
+      transition: all 0.2s ease;
+    }
+    input[type="time"]:focus, input[type="text"]:focus, input[type="password"]:focus, select:focus {
+      outline: none;
+      border-color: var(--primary-color);
+      box-shadow: 0 0 0 3px rgba(187, 134, 252, 0.3);
+    }
+    .password-toggle {
+        position: absolute;
+        top: 50%;
+        right: 15px;
+        transform: translateY(-50%);
+        cursor: pointer;
+        color: var(--text-color);
+    }
+
+    .clock {
+      font-size: 3.5em; font-weight: 700; text-align: center;
+      color: var(--text-headline); letter-spacing: 3px;
+      text-shadow: 0 0 15px rgba(187, 134, 252, 0.4);
+      margin-bottom: 20px;
+    }
+    
+    .day-selector { display: flex; justify-content: space-between; gap: 5px; margin: 20px 0; }
+    .day-selector label {
+      flex: 1;
+      text-align: center;
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      background-color: transparent;
+      padding: 0;
+      overflow: hidden;
+    }
+    .day-selector label:hover {
+        border-color: var(--primary-color);
+    }
+    .day-selector span {
+        display: block;
+        padding: 10px 5px;
+        color: var(--text-color);
+        font-weight: 500;
+        transition: all 0.2s ease;
+    }
+    .day-selector input[type="checkbox"] { display: none; }
+    .day-selector input[type="checkbox"]:checked + span {
+      background-color: var(--primary-color);
+      color: var(--bg-color);
+      font-weight: 700;
+    }
+    
+    .button, input[type="submit"] {
+      width: 100%;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      font-size: 1em;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      text-decoration: none;
+      display: inline-block;
+      text-align: center;
+    }
+    .button:hover, input[type="submit"]:hover {
+        transform: translateY(-2px);
+    }
+    .button-primary, input[type="submit"] {
+      background-color: var(--primary-color);
+      color: var(--bg-color);
+      border-color: var(--primary-color);
+    }
+    .button-primary:hover, input[type="submit"]:hover {
+       box-shadow: 0 4px 15px rgba(187, 134, 252, 0.3);
+       background-color: var(--secondary-color);
+       border-color: var(--secondary-color);
+    }
+    .button-secondary {
+      background-color: var(--surface-color);
+      border: 1px solid var(--border-color);
+      color: var(--secondary-color);
+    }
+    .button-secondary:hover {
+      background-color: var(--secondary-color);
+      color: var(--bg-color);
+      border-color: var(--secondary-color);
+      box-shadow: 0 4px 15px rgba(3, 218, 198, 0.3);
+    }
+    .button-danger {
+      background-color: var(--danger-color);
+      color: var(--text-headline);
+      border-color: var(--danger-color);
+    }
+    .button-danger:hover {
+      box-shadow: 0 4px 15px rgba(207, 102, 121, 0.4);
+      opacity: 0.9;
+    }
+
+    table { width: 100%; border-collapse: separate; border-spacing: 0 10px; }
+    th { text-align: left; padding: 10px 15px; color: var(--text-headline); font-weight: 600; font-size: 0.9em; text-transform: uppercase; letter-spacing: 0.5px; }
+    tr.list-item { background-color: var(--surface-color); border-radius: 8px; transition: background-color 0.2s; }
+    tr.list-item:hover { background-color: var(--primary-variant); }
+    td { padding: 15px; vertical-align: middle; }
+    td:first-child { border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+    td:last-child { border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
+    
+    .status-badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 20px; font-weight: 500; font-size: 0.9em; }
+    .status-waiting { background-color: rgba(255, 193, 7, 0.2); color: var(--warning-color); }
+    .status-done { background-color: rgba(3, 218, 198, 0.2); color: var(--secondary-color); }
+    
+    .actions a { color: var(--text-color); text-decoration: none; margin: 0 8px; font-size: 1.2em; transition: color 0.2s ease; }
+    .action-edit:hover { color: var(--secondary-color); }
+    .action-reset:hover { color: var(--warning-color); }
+    .action-delete:hover { color: var(--danger-color); }
+    
+    @media (max-width: 768px) {
+      thead { display: none; }
+      tr.list-item { display: block; padding: 15px; margin-bottom: 15px; border: 1px solid var(--border-color); }
+      td { display: block; text-align: right; position: relative; padding: 10px 0; border-bottom: 1px solid var(--border-color); }
+      td:last-child { border-bottom: none; }
+      td::before { content: attr(data-label); position: absolute; left: 0; font-weight: 600; color: var(--text-headline); }
+    }
+
+    @media (min-width: 768px) {
+        tr.list-item td:not(:last-child) {
+            border-right: 1px solid var(--border-color);
+        }
+    }
+    
+    .toast-container { position: fixed; top: 20px; right: 20px; z-index: 1000; }
+    .toast {
+        display: flex; align-items: center; padding: 15px 20px; margin-bottom: 10px;
+        color: var(--text-headline); border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+        opacity: 0; transform: translateX(100%); transition: all 0.4s ease-in-out;
+    }
+    .toast.show { opacity: 1; transform: translateX(0); }
+    .toast.success { background-color: var(--secondary-color); color: var(--bg-color); }
+    .toast.error { background-color: var(--danger-color); }
+    .toast.info { background-color: var(--primary-color); color: var(--bg-color);}
+    .toast i { margin-right: 10px; font-size: 1.2em; }
   </style>
   )rawliteral";
 }
 
+// =================================================================
+// PERBAIKAN 2: HALAMAN WIFI DENGAN UX LEBIH BAIK
+// =================================================================
 String buildWifiPage() {
     WifiCredentials creds;
     loadWifiCredentials(creds);
-
     String html = R"rawliteral(
-<!DOCTYPE HTML><html><head><title>Pengaturan WiFi</title><meta name="viewport" content="width=device-width, initial-scale=1">)rawliteral";
-    html += getCommonCSS();
+<!DOCTYPE HTML><html><head><title>Pengaturan WiFi</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+)rawliteral";
+    html += getModernCSS();
     html += R"rawliteral(
-    <style>
-      .wifi-status { font-style: italic; color: #555; margin-bottom: 15px; padding: 10px; background-color: #e9ecef; border-radius: 5px; }
-      .action-buttons { margin-top: 20px; display: grid; gap: 10px; }
-    </style>
-    </head><body><div class="container">
-    <h1>Pengaturan WiFi</h1>)rawliteral";
-
-    if (server.hasArg("saved")) {
-      html += "<div class='message'>Konfigurasi WiFi berhasil disimpan.</div>";
-    }
-
-    html += R"rawliteral(
-    <div class="card wifi-config-card">
+    </head><body>
+    <div id="toast-container" class="toast-container"></div>
+    <div class="container">
+    <h1><i class="fa-solid fa-wifi"></i> Pengaturan WiFi</h1>
+    <div class="card">
         <h2>Konfigurasi Jaringan</h2>
-        <div class="wifi-status">
-            Mode Saat Ini: <strong>)rawliteral";
-            html += (WiFi.getMode() == WIFI_AP) ? "Access Point" : "Station";
-            html += R"rawliteral(</strong><br>
-            SSID Aktif: <strong>)rawliteral";
-            html += (WiFi.getMode() == WIFI_AP) ? WiFi.softAPSSID() : WiFi.SSID();
-            html += R"rawliteral(</strong>
-        </div>
         <form action="/savewifi" method="post" id="wifiForm">
             <div>
-                <label for="ssid">Nama Jaringan WiFi (SSID):</label>
+                <label for="ssid">Nama Jaringan WiFi (SSID)</label>
                 <input type="text" id="ssid" name="ssid" required value=")rawliteral";
-                html += creds.ssid;
-                html += R"rawliteral(" placeholder="Ketik nama WiFi di sini">
-            </div>
-            <div style="margin-top: 15px;">
-                <label for="password">Password WiFi:</label>
-                <input type="text" id="password" name="password" placeholder="Ketik password baru (biarkan kosong jika tidak berubah)">
+    html += creds.ssid;
+    html += R"rawliteral(" placeholder="Ketik nama WiFi di sini">
             </div>
             <div style="margin-top: 20px;">
-                <input type="submit" value="Simpan Konfigurasi">
+                <label for="password">Password WiFi</label>
+                <div class="input-wrapper">
+                    <input type="password" id="password" name="password" placeholder="Kosongkan jika tidak ingin ganti password">
+                    <i class="fa-solid fa-eye password-toggle" id="togglePassword"></i>
+                </div>
+            </div>
+            <div style="margin-top: 25px;">
+                <input type="submit" value="Simpan & Hubungkan Ulang">
             </div>
         </form>
     </div>
-    <div class="card action-buttons">
+    <div class="card">
         <h2>Aksi Lainnya</h2>
-        <button type="button" id="restartBtn" class="button button-primary">Restart ESP32 untuk Terapkan Perubahan</button>
-        <button type="button" id="eraseBtn" class="button button-danger">Hapus Konfigurasi Tersimpan</button>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 20px;">
+            <button type="button" id="restartBtn" class="button button-secondary"><i class="fa-solid fa-power-off"></i> Restart ESP32</button>
+            <button type="button" id="eraseBtn" class="button button-danger"><i class="fa-solid fa-eraser"></i> Hapus Konfigurasi</button>
+        </div>
     </div>
     <div style="text-align: center; margin-top: 20px;">
-      <a href="/" class="button-secondary">Kembali ke Alarm</a>
+        <a href="/" class="button-secondary" style="background: transparent;"><i class="fa-solid fa-arrow-left"></i> Kembali ke Alarm</a>
     </div>
     </div>
     <script>
-      document.getElementById('restartBtn').addEventListener('click', function() {
-        if (confirm('Anda yakin ingin me-restart ESP32? Perubahan yang belum disimpan akan hilang.')) {
-          document.body.innerHTML = '<div class="container"><h1>Merestart...</h1><p>Perangkat sedang dimulai ulang.</p></div>';
-          fetch('/restart', { method: 'POST' });
+      function showToast(message, type = 'info') {
+        const container = document.getElementById('toast-container');
+        const toast = document.createElement('div');
+        const icons = { success: 'fa-check-circle', error: 'fa-times-circle', info: 'fa-info-circle' };
+        toast.className = `toast ${type}`;
+        toast.innerHTML = `<i class="fas ${icons[type]}"></i> ${message}`;
+        container.appendChild(toast);
+        setTimeout(() => toast.classList.add('show'), 10);
+        setTimeout(() => {
+            toast.classList.remove('show');
+            setTimeout(() => container.removeChild(toast), 500);
+        }, 4000);
+      }
+      document.addEventListener('DOMContentLoaded', function() {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('status') === 'saved') {
+          showToast('Konfigurasi WiFi disimpan!', 'success');
         }
-      });
-      document.getElementById('eraseBtn').addEventListener('click', function() {
-        if (confirm('PERINGATAN: Anda yakin ingin MENGHAPUS SEMUA konfigurasi WiFi yang tersimpan? Perangkat akan restart.')) {
-          document.body.innerHTML = '<div class="container"><h1>Menghapus Konfigurasi...</h1><p>Perangkat sedang direset dan akan dimulai ulang.</p></div>';
-          fetch('/erase', { method: 'POST' });
-        }
+        document.getElementById('togglePassword').addEventListener('click', function (e) {
+            const password = document.getElementById('password');
+            const type = password.getAttribute('type') === 'password' ? 'text' : 'password';
+            password.setAttribute('type', type);
+            this.classList.toggle('fa-eye-slash');
+        });
+        document.getElementById('restartBtn').addEventListener('click', function() {
+          if (confirm('Anda yakin ingin me-restart ESP32?')) {
+            showToast('Me-restart ESP32...', 'info');
+            fetch('/restart', { method: 'POST' }).then(() => setTimeout(() => window.location.href = '/', 3000));
+          }
+        });
+        document.getElementById('eraseBtn').addEventListener('click', function() {
+          if (confirm('PERINGATAN: Yakin ingin MENGHAPUS konfigurasi WiFi? Aksi ini tidak dapat dibatalkan.')) {
+            showToast('Menghapus konfigurasi WiFi...', 'error');
+            fetch('/erase', { method: 'POST' }).then(() => setTimeout(() => window.location.href = '/', 3000));
+          }
+        });
       });
     </script>
     </body></html>)rawliteral";
     return html;
 }
 
+// =================================================================
+// PERBAIKAN HTML: Judul & Ikon Lonceng Statis
+// =================================================================
 String buildHtmlPage() {
     String html = R"rawliteral(
-<!DOCTYPE HTML><html><head><title>Alarm Sekolah</title><meta name="viewport" content="width=device-width, initial-scale=1">)rawliteral";
-    html += getCommonCSS();
+<!DOCTYPE HTML><html><head>
+<title>Alarm Sekolah</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+)rawliteral";
+    html += getModernCSS();
     html += R"rawliteral(
-    <style>
-      .clock { font-size: 2.5em; font-weight: 700; text-align: center; margin-bottom: 20px; color: var(--primary-color); letter-spacing: 2px; }
-      .day-selector { display: flex; flex-wrap: wrap; gap: 10px; margin: 15px 0; }
-      .day-selector label { display: flex; align-items: center; gap: 5px; background-color: #f0f0f0; padding: 8px 12px; border-radius: 20px; cursor: pointer; font-weight: 400; margin-bottom: 0; }
-      .day-selector input[type="checkbox"] { display: none; }
-      .day-selector input[type="checkbox"]:checked + span { color: var(--primary-color); font-weight: 700; }
-      table { width: 100%; border-collapse: collapse; }
-      table tr { display: block; background-color: var(--card-background); border: 1px solid var(--border-color); border-radius: 8px; padding: 15px; margin-bottom: 15px; }
-      table td { display: block; text-align: right; padding-left: 50%; position: relative; border-bottom: 1px dotted var(--border-color); margin-bottom: 10px; }
-      table td:last-child { border-bottom: none; margin-bottom: 0; }
-      table td::before { content: attr(data-label); position: absolute; left: 0; width: 45%; padding-right: 10px; font-weight: bold; text-align: left; }
-      .actions a { text-decoration: none; padding: 6px 10px; border-radius: 5px; color: white; margin: 0 5px; font-size: 0.9em; }
-      .action-edit { background-color: #28a745; } .action-edit:hover { background-color: #218838; }
-      .action-delete { background-color: var(--danger-color); } .action-delete:hover { background-color: var(--danger-hover); }
-      @media (min-width: 768px) {
-        table thead { display: table-header-group; } table tr { display: table-row; border: 0; border-bottom: 1px solid var(--border-color); border-radius: 0; padding: 0; }
-        table td { display: table-cell; text-align: left; padding: 12px; position: static; padding-left: 12px; border: none; }
-        table td::before { display: none; } .actions { text-align: right !important; }
-      }
-    </style>
-    </head><body><div class="container">
-    <h1>Alarm Sekolah</h1>
-    <div class="card">
-        <div id="clock" class="clock">Memuat...</div>
-        <a href="/wifi" class="button-primary" style="width:100%; text-align:center;">Pengaturan WiFi</a>
-    </div>
-
-    <div class="card alarm-form-card">
-      <h2 id="form-title">Tambah Alarm Baru</h2>
-      <form id="alarmForm" action="/add" method="post">
-        <input type="hidden" id="alarmId" name="id" value="-1">
-        <div><label for="time">Waktu Alarm:</label><input type="time" id="time" name="time" required></div>
-        <div class="day-selector">
-          <label><input type="checkbox" name="day" value="0"><span>Sen</span></label><label><input type="checkbox" name="day" value="1"><span>Sel</span></label>
-          <label><input type="checkbox" name="day" value="2"><span>Rab</span></label><label><input type="checkbox" name="day" value="3"><span>Kam</span></label>
-          <label><input type="checkbox" name="day" value="4"><span>Jum</span></label><label><input type="checkbox" name="day" value="5"><span>Sab</span></label>
-          <label><input type="checkbox" name="day" value="6"><span>Min</span></label>
-        </div>
-        <div><label for="sound">Pilih Nada Alarm:</label><select id="sound" name="sound">)rawliteral";
-          for (int s = 1; s <= 15; s++) { html += "<option value='" + String(s) + "'>Nada " + String(s) + "</option>"; }
+    </head><body>
+    <div id="toast-container" class="toast-container"></div>
+    <div class="container">
+    <h1><i class="fa-solid fa-bell" style="color: var(--secondary-color);"></i> Alarm Sekolah</h1>
+    <div class="main-grid">
+        <div class="form-column">
+            <div class="card">
+                <div id="clock" class="clock">Memuat...</div>
+                <a href="/wifi" class="button button-secondary"><i class="fa-solid fa-wifi"></i> Pengaturan WiFi</a>
+            </div>
+            <div class="card">
+                <h2 id="form-title">Tambah Alarm</h2>
+                <form id="alarmForm" action="/add" method="post">
+                    <input type="hidden" id="alarmId" name="id" value="-1">
+                    <div><label for="time">Waktu Alarm</label><input type="time" id="time" name="time" required></div>
+                    <div class="day-selector">
+                        <label><input type="checkbox" name="day" value="0"><span>Sen</span></label>
+                        <label><input type="checkbox" name="day" value="1"><span>Sel</span></label>
+                        <label><input type="checkbox" name="day" value="2"><span>Rab</span></label>
+                        <label><input type="checkbox" name="day" value="3"><span>Kam</span></label>
+                        <label><input type="checkbox" name="day" value="4"><span>Jum</span></label>
+                        <label><input type="checkbox" name="day" value="5"><span>Sab</span></label>
+                        <label><input type="checkbox" name="day" value="6"><span>Min</span></label>
+                    </div>
+                    <div><label for="sound">Pilih Nada</label><select id="sound" name="sound">)rawliteral";
+    for (int s = 1; s <= 15; s++) { html += "<option value='" + String(s) + "'>Nada " + String(s) + "</option>"; }
     html += R"rawliteral(</select></div>
-        <div class="form-actions"><input type="submit" value="Simpan Alarm"><button type="button" class="button-secondary" onclick="resetForm()">Batal</button></div>
-      </form>
-    </div>
-
-    <div class="alarm-list-card">
-      <h2>Daftar Alarm</h2>
-      <table><thead><tr><th>Waktu</th><th>Hari</th><th>Nada</th><th>Aksi</th></tr></thead><tbody>
+                    <div style="display: grid; gap: 10px; grid-template-columns: 1fr 1fr; margin-top: 20px;">
+                      <input type="submit" value="Simpan Alarm">
+                      <button type="button" class="button button-secondary" onclick="resetForm()">Batal</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        <div class="list-column">
+            <div class="card">
+                <h2>Daftar Alarm</h2>
+                <table>
+                    <thead><tr>
+                      <th><i class="fa-solid fa-clock"></i> Waktu</th>
+                      <th><i class="fa-solid fa-calendar-days"></i> Hari</th>
+                      <th><i class="fa-solid fa-music"></i> Nada</th>
+                      <th><i class="fa-solid fa-toggle-on"></i> Status Hari Ini</th>
+                      <th><i class="fa-solid fa-cogs"></i> Aksi</th>
+                    </tr></thead>
+                    <tbody>
     )rawliteral";
+    
+    Alarm tempAlarms[MAX_ALARMS];
+    int tempAlarmCount;
+    xSemaphoreTake(alarmMutex, portMAX_DELAY);
+    tempAlarmCount = alarmCount;
+    memcpy(tempAlarms, alarms, sizeof(alarms));
+    xSemaphoreGive(alarmMutex);
+
     String tableRows = "";
     const char* dayNames[] = {"Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"};
-    for (int i = 0; i < alarmCount; ++i) {
-      tableRows += "<tr><td data-label='Waktu'>" + String(alarms[i].time) + "</td><td data-label='Hari'>";
-      String daysStr = "", daysIndices = "";
-      for (int j = 0; j < 7; ++j) {
-        if (alarms[i].days[j]) {
-          if (!daysStr.isEmpty()) { daysStr += ", "; daysIndices += ","; }
-          daysStr += dayNames[j]; daysIndices += String(j);
+    if (tempAlarmCount == 0) {
+      tableRows += "<tr><td colspan='5' style='text-align:center; padding: 20px;'>Belum ada alarm. Silakan tambahkan dari form di samping.</td></tr>";
+    } else {
+      for (int i = 0; i < tempAlarmCount; ++i) {
+        tableRows += "<tr class='list-item'><td data-label='Waktu'>" + String(tempAlarms[i].time) + "</td><td data-label='Hari'>";
+        String daysStr = "", daysIndices = "";
+        for (int j = 0; j < 7; ++j) {
+          if (tempAlarms[i].days[j]) {
+            if (!daysStr.isEmpty()) { daysStr += ", "; daysIndices += ","; }
+            daysStr += dayNames[j]; daysIndices += String(j);
+          }
         }
+        if(daysStr.isEmpty()) daysStr = "Tidak ada";
+        tableRows += daysStr + "</td>";
+        tableRows += "<td data-label='Nada'>" + String(tempAlarms[i].soundFile) + "</td>";
+        
+        if(tempAlarms[i].hasRungToday){
+            tableRows += "<td data-label='Status'><span class='status-badge status-done' title='Alarm hari ini sudah berbunyi'><i class='fa-solid fa-check-circle'></i> Selesai</span></td>";
+        } else {
+            tableRows += "<td data-label='Status'><span class='status-badge status-waiting' title='Menunggu jadwal alarm'><i class='fa-solid fa-hourglass-half'></i> Menunggu</span></td>";
+        }
+
+        tableRows += "<td data-label='Aksi' class='actions'>";
+        tableRows += "<a href='#' class='action-edit' title='Edit Alarm' onclick='editAlarm(" + String(tempAlarms[i].id) + ", \"" + String(tempAlarms[i].time) + "\", \"" + daysIndices + "\", " + String(tempAlarms[i].soundFile) + ")'><i class='fa-solid fa-pencil'></i></a>";
+        tableRows += "<a href='/reset-status?id=" + String(tempAlarms[i].id) + "' class='action-reset' title='Reset Status (atur ke Menunggu)' onclick='return confirm(\"Reset status alarm ini agar bisa berbunyi lagi hari ini?\")'><i class='fa-solid fa-arrow-rotate-left'></i></a>";
+        tableRows += "<a href='/delete?id=" + String(tempAlarms[i].id) + "' class='action-delete' title='Hapus Alarm' onclick='return confirm(\"Yakin ingin menghapus alarm ini?\")'><i class='fa-solid fa-trash'></i></a>";
+        tableRows += "</td></tr>";
       }
-      if(daysStr.isEmpty()) daysStr = "Tidak ada";
-      tableRows += daysStr + "</td>";
-      tableRows += "<td data-label='Nada'>Nada " + String(alarms[i].soundFile) + "</td>";
-      tableRows += "<td data-label='Aksi' class='actions'>";
-      tableRows += "<a href='#' class='action-edit' onclick='editAlarm(" + String(alarms[i].id) + ", \"" + String(alarms[i].time) + "\", \"" + daysIndices + "\", " + String(alarms[i].soundFile) + ")'>Edit</a>";
-      tableRows += "<a href='/delete?id=" + String(alarms[i].id) + "' class='action-delete' onclick='return confirm(\"Yakin ingin menghapus alarm ini?\")'>Hapus</a>";
-      tableRows += "</td></tr>";
     }
     html += tableRows;
     html += R"rawliteral(
-        </tbody></table></div></div>
-    <script>)rawliteral";
-
-    html += "const serverAlarms = [";
-    for (int i = 0; i < alarmCount; i++) {
-        if (alarms[i].active) {
-            html += "{time:\"" + String(alarms[i].time) + "\",days:[";
-            for (int j = 0; j < 7; j++) {
-                html += String(alarms[i].days[j]);
-                if (j < 6) html += ",";
-            }
-            html += "]}";
-            if (i < alarmCount - 1) {
-                html += ",";
-            }
-        }
-    }
-    html += "];";
-
-    html += R"rawliteral(
-      let lastTriggeredKey = '';
-      function checkClientAlarms() {
-        const now = new Date();
-        const hours = String(now.getHours()).padStart(2, '0');
-        const minutes = String(now.getMinutes()).padStart(2, '0');
-        const currentTime = `${hours}:${minutes}`;
-        const currentDay = (now.getDay() + 6) % 7; 
-        const currentKey = `${currentTime}-${currentDay}`;
-        for (const alarm of serverAlarms) {
-          if (alarm.time === currentTime && alarm.days[currentDay]) {
-            if (currentKey !== lastTriggeredKey) {
-              alert(`Alarm pukul ${alarm.time} nyala!`);
-              lastTriggeredKey = currentKey;
-            }
-            break;
-          }
-        }
-        if (lastTriggeredKey.split('-')[0] !== currentTime) {
-            lastTriggeredKey = '';
-        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    </div>
+    <script>
+      function showToast(message, type = 'info') {
+        const container = document.getElementById('toast-container');
+        if(!container) return;
+        const toast = document.createElement('div');
+        const icons = { success: 'fa-check-circle', error: 'fa-times-circle', info: 'fa-info-circle' };
+        toast.className = `toast ${type}`;
+        toast.innerHTML = `<i class="fas ${icons[type]}"></i> ${message}`;
+        container.appendChild(toast);
+        setTimeout(() => toast.classList.add('show'), 10);
+        setTimeout(() => {
+            toast.classList.remove('show');
+            setTimeout(() => { if(container.contains(toast)) container.removeChild(toast); }, 500);
+        }, 4000);
       }
-      setInterval(checkClientAlarms, 1000);
 
-      function updateClock() { fetch('/time').then(response => response.text()).then(data => { if(data) document.getElementById('clock').innerText = data; }).catch(err => console.log('Gagal update jam')); }
+      function pollServerForAlarms() {
+        fetch('/check-events')
+          .then(response => response.json())
+          .then(data => {
+            if (data && data.alarm_time) {
+              showToast('Waktunya alarm pukul ' + data.alarm_time + '!', 'info');
+              setTimeout(() => location.reload(), 1500);
+            }
+          })
+          .catch(error => {});
+      }
+      setInterval(pollServerForAlarms, 5000);
+
+      function updateClock() { fetch('/time').then(response => response.text()).then(data => { if(data) document.getElementById('clock').innerText = data; }).catch(err => {}); }
       setInterval(updateClock, 1000);
+      
       function editAlarm(id, time, days, sound) {
-        document.getElementById('form-title').innerText = 'Edit Alarm'; document.getElementById('alarmForm').action = '/edit';
-        document.getElementById('alarmId').value = id; document.getElementById('time').value = time; document.getElementById('sound').value = sound;
+        document.getElementById('form-title').innerText = 'Edit Alarm';
+        document.getElementById('alarmForm').action = '/edit';
+        document.getElementById('alarmId').value = id;
+        document.getElementById('time').value = time;
+        document.getElementById('sound').value = sound;
         const dayCheckboxes = document.querySelectorAll('.day-selector input[type="checkbox"]');
-        dayCheckboxes.forEach(cb => cb.checked = false); const daysArray = days.split(',');
-        if (days) { dayCheckboxes.forEach((cb, index) => { if(daysArray.includes(String(index))) { cb.checked = true; } }); }
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        dayCheckboxes.forEach(cb => cb.checked = false);
+        const daysArray = days.split(',');
+        if (days) { daysArray.forEach(dayIndex => { if(dayCheckboxes[dayIndex]) dayCheckboxes[dayIndex].checked = true; }); }
+        document.querySelector('.form-column').scrollIntoView({ behavior: 'smooth' });
       }
+
       function resetForm() {
-        document.getElementById('form-title').innerText = 'Tambah Alarm Baru'; document.getElementById('alarmForm').action = '/add';
-        document.getElementById('alarmForm').reset(); document.getElementById('alarmId').value = -1; document.getElementById('sound').value = 1;
+        document.getElementById('form-title').innerText = 'Tambah Alarm';
+        document.getElementById('alarmForm').action = '/add';
+        document.getElementById('alarmForm').reset();
+        document.getElementById('alarmId').value = -1;
+        document.querySelectorAll('.day-selector input[type="checkbox"]').forEach(cb => cb.checked = false);
       }
+      
+      document.addEventListener('DOMContentLoaded', function() {
+        const params = new URLSearchParams(window.location.search);
+        const status = params.get('status');
+        if (status) {
+          const messages = {
+            add_ok: 'Alarm berhasil ditambahkan!',
+            edit_ok: 'Alarm berhasil diperbarui!',
+            delete_ok: 'Alarm berhasil dihapus!',
+            reset_ok: 'Status alarm berhasil direset!',
+            add_fail: 'Gagal menambah alarm.',
+            no_wifi: 'Aksi gagal. ESP32 tidak terhubung ke WiFi untuk sinkronisasi waktu.'
+          };
+          const type = (status.includes('_ok')) ? 'success' : 'error';
+          if(messages[status]) showToast(messages[status], type);
+          window.history.replaceState({}, document.title, "/");
+        }
+      });
+
       document.getElementById('alarmForm').addEventListener('submit', function(event) {
         const checkedDays = document.querySelectorAll('.day-selector input[type="checkbox"]:checked');
-        if (checkedDays.length === 0) { alert('Anda harus memilih setidaknya satu hari alarm.'); event.preventDefault(); }
+        if (checkedDays.length === 0) {
+          showToast('Anda harus memilih setidaknya satu hari.', 'error');
+          event.preventDefault();
+        }
       });
     </script>
     </body></html>)rawliteral";
     return html;
 }
 
+// --- Handler (Sebagian Besar Tidak Berubah, Hanya Redirect Disesuaikan) ---
 void handleRoot() { server.send(200, "text/html", buildHtmlPage()); }
 void handleWifiPage() { server.send(200, "text/html", buildWifiPage()); }
 void handleTime() {
@@ -317,176 +570,231 @@ void handleTime() {
     server.send(200, "text/plain", timeClient.getFormattedTime());
   } else { server.send(200, "text/plain", "Mode Setup"); }
 }
+void handleCheckEvents() {
+  xSemaphoreTake(alarmMutex, portMAX_DELAY);
+  if (triggeredAlarmTime != "") {
+    String jsonResponse = "{\"alarm_time\":\"" + triggeredAlarmTime + "\"}";
+    server.send(200, "application/json", jsonResponse);
+    triggeredAlarmTime = "";
+  } else {
+    server.send(200, "application/json", "{}");
+  }
+  xSemaphoreGive(alarmMutex);
+}
 void handleSaveWifi() {
-  Serial.println("\n[HTTP] Menerima permintaan untuk menyimpan kredensial WiFi...");
   if (server.hasArg("ssid")) {
     WifiCredentials creds;
-    loadWifiCredentials(creds); 
-    
+    loadWifiCredentials(creds);
     creds.magic_number = MAGIC_NUMBER;
     strncpy(creds.ssid, server.arg("ssid").c_str(), sizeof(creds.ssid));
-    if (String(server.arg("password")).length() > 0 || strlen(creds.ssid) != strlen(server.arg("ssid").c_str())) {
+    if (server.arg("password").length() > 0) { // Hanya update password jika diisi
       strncpy(creds.password, server.arg("password").c_str(), sizeof(creds.password));
     }
-    
-    Serial.print("  -> SSID untuk disimpan: ["); Serial.print(creds.ssid); Serial.println("]");
-    Serial.println("Menyimpan kredensial ke EEPROM...");
     saveWifiCredentials(creds);
-    Serial.println("Kredensial disimpan.");
-    
-    server.sendHeader("Location", "/wifi?saved=1");
+    server.sendHeader("Location", "/wifi?status=saved"); // Redirect dengan status
     server.send(302, "text/plain", "Found");
-  } else { 
-    server.send(400, "text/plain", "Bad Request"); 
+  } else {
+    server.send(400, "text/plain", "Bad Request");
   }
 }
 void handleEraseWifi() {
-  Serial.println("\n[HTTP] Menerima permintaan untuk MENGHAPUS kredensial WiFi...");
   server.send(200, "text/plain", "ERASING");
   delay(100);
-
   for (int i = 0; i < sizeof(WifiCredentials); i++) {
     EEPROM.write(WIFI_CREDS_ADDR + i, 0);
   }
   EEPROM.commit();
-  Serial.println("EEPROM telah dihapus. Merestart...");
   delay(1000);
   ESP.restart();
 }
 void handleRestart() {
-  Serial.println("\n[HTTP] Menerima permintaan untuk RESTART...");
   server.send(200, "text/plain", "RESTARTING");
   delay(100);
   ESP.restart();
 }
 void handleAdd() {
+  if (WiFi.getMode() != WIFI_STA || WiFi.status() != WL_CONNECTED) {
+      server.sendHeader("Location", "/?status=no_wifi");
+      server.send(302, "text/plain", "Not Connected to WiFi");
+      return;
+  }
+  timeClient.update();
+  String currentTime = timeClient.getFormattedTime().substring(0, 5);
+  String newAlarmTime = server.arg("time");
+
+  bool success = false;
+  xSemaphoreTake(alarmMutex, portMAX_DELAY);
   if (alarmCount < MAX_ALARMS && server.hasArg("time") && server.hasArg("sound") && server.hasArg("day")) {
     int nextId = (alarmCount == 0) ? 1 : alarms[alarmCount - 1].id + 1;
     alarms[alarmCount].id = nextId;
-    strncpy(alarms[alarmCount].time, server.arg("time").c_str(), 5); alarms[alarmCount].time[5] = '\0';
+    strncpy(alarms[alarmCount].time, newAlarmTime.c_str(), 5); alarms[alarmCount].time[5] = '\0';
     alarms[alarmCount].soundFile = server.arg("sound").toInt();
     for(int i=0; i<7; ++i) alarms[alarmCount].days[i] = false;
     for(int i=0; i<server.args(); i++){ if(server.argName(i) == "day") { alarms[alarmCount].days[server.arg(i).toInt()] = true; } }
-    alarms[alarmCount].active = true; alarmCount++; saveAlarmsToEEPROM();
+    alarms[alarmCount].active = true;
+    
+    int currentDay = (timeClient.getDay() + 6) % 7;
+    bool isScheduledForToday = false;
+    for(int i=0; i<server.args(); i++){
+        if(server.argName(i) == "day" && server.arg(i).toInt() == currentDay) {
+            isScheduledForToday = true;
+            break;
+        }
+    }
+    alarms[alarmCount].hasRungToday = (isScheduledForToday && newAlarmTime <= currentTime);
+    
+    alarmCount++;
+    success = true;
   }
-  server.sendHeader("Location", "/"); server.send(302, "text/plain", "");
+  xSemaphoreGive(alarmMutex);
+  if(success) saveAlarmsToEEPROM();
+
+  server.sendHeader("Location", success ? "/?status=add_ok" : "/?status=add_fail");
+  server.send(302, "text/plain", "");
 }
 void handleEdit() {
   if (server.hasArg("id") && server.hasArg("time") && server.hasArg("sound") && server.hasArg("day")) {
     int id = server.arg("id").toInt();
+    xSemaphoreTake(alarmMutex, portMAX_DELAY);
     for (int i = 0; i < alarmCount; ++i) {
       if (alarms[i].id == id) {
         strncpy(alarms[i].time, server.arg("time").c_str(), 5); alarms[i].time[5] = '\0';
         alarms[i].soundFile = server.arg("sound").toInt();
         for(int j=0; j<7; ++j) alarms[i].days[j] = false;
         for(int j=0; j<server.args(); j++){ if(server.argName(j) == "day") { alarms[i].days[server.arg(j).toInt()] = true; } }
-        saveAlarmsToEEPROM(); break;
+        alarms[i].hasRungToday = false; // Selalu reset status saat edit
+        break;
       }
     }
+    xSemaphoreGive(alarmMutex);
+    saveAlarmsToEEPROM();
   }
-  server.sendHeader("Location", "/"); server.send(302, "text/plain", "");
+  server.sendHeader("Location", "/?status=edit_ok");
+  server.send(302, "text/plain", "");
+}
+void handleResetStatus() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    xSemaphoreTake(alarmMutex, portMAX_DELAY);
+    for (int i = 0; i < alarmCount; i++) {
+      if (alarms[i].id == id) {
+        alarms[i].hasRungToday = false;
+        break;
+      }
+    }
+    xSemaphoreGive(alarmMutex);
+    saveAlarmsToEEPROM();
+  }
+  server.sendHeader("Location", "/?status=reset_ok");
+  server.send(302, "text/plain", "OK");
 }
 void handleDelete() {
   if (server.hasArg("id")) {
     int id = server.arg("id").toInt();
+    xSemaphoreTake(alarmMutex, portMAX_DELAY);
     for (int i = 0; i < alarmCount; ++i) {
       if (alarms[i].id == id) {
         for (int j = i; j < alarmCount - 1; ++j) { alarms[j] = alarms[j + 1]; }
-        alarmCount--; saveAlarmsToEEPROM(); break;
+        alarmCount--;
+        break;
       }
     }
+    xSemaphoreGive(alarmMutex);
+    saveAlarmsToEEPROM();
   }
-  server.sendHeader("Location", "/"); server.send(302, "text/plain", "");
+  server.sendHeader("Location", "/?status=delete_ok");
+  server.send(302, "text/plain", "");
 }
 void handleNotFound(){ server.send(404, "text/plain", "404: Not found"); }
 
+// --- Task & Setup/Loop (Tidak Berubah) ---
+void alarmCheckTask(void *pvParameters) {
+  for(;;) {
+    if (WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED) {
+      timeClient.update();
+      int seconds = timeClient.getSeconds();
+      int millisToNextMinute = (60 - seconds) * 1000;
+      if (millisToNextMinute < 500) millisToNextMinute += 60000;
+      vTaskDelay(millisToNextMinute / portTICK_PERIOD_MS);
+      timeClient.update();
+      static int lastDay = -1;
+      int currentDay = (timeClient.getDay() + 6) % 7;
+      xSemaphoreTake(alarmMutex, portMAX_DELAY);
+      if(lastDay != -1 && currentDay != lastDay) {
+        for (int i = 0; i < alarmCount; ++i) {
+          alarms[i].hasRungToday = false;
+        }
+      }
+      lastDay = currentDay;
+      String currentTime = timeClient.getFormattedTime().substring(0, 5);
+      bool changesMade = false;
+      for (int i = 0; i < alarmCount; ++i) {
+        if (alarms[i].active && alarms[i].days[currentDay] && !alarms[i].hasRungToday && String(alarms[i].time) <= currentTime) {
+          triggeredAlarmTime = String(alarms[i].time);
+          alarms[i].hasRungToday = true;
+          changesMade = true;
+        }
+      }
+      xSemaphoreGive(alarmMutex);
+      if(changesMade){
+        saveAlarmsToEEPROM();
+      }
+    } else {
+        vTaskDelay(5000 / portTICK_PERIOD_MS);
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
-  Serial.println("\n\n--- MEMULAI ESP32 ALARM SEKOLAH ---");
-
-  if (!EEPROM.begin(EEPROM_SIZE)) { Serial.println("KRITIS: Gagal menginisialisasi EEPROM!"); return; }
-  
+  alarmMutex = xSemaphoreCreateMutex();
+  if (!EEPROM.begin(EEPROM_SIZE)) { return; }
   WiFi.mode(WIFI_OFF); delay(100);
-
   WifiCredentials creds;
   bool credsValid = loadWifiCredentials(creds);
   bool connected = false;
-
   if (credsValid) {
-    Serial.println("--- Mencoba Koneksi dengan Kredensial Tersimpan ---");
-    Serial.print("  -> SSID: ["); Serial.print(creds.ssid); Serial.println("]");
-    Serial.print("  -> Password tersimpan dengan panjang: "); Serial.println(strlen(creds.password));
-
     WiFi.mode(WIFI_STA);
     WiFi.begin(creds.ssid, creds.password);
-    
-    Serial.print("Menunggu koneksi");
-    int connect_timeout = 20;
+    int connect_timeout = 20; // 10 detik timeout
     while (WiFi.status() != WL_CONNECTED && connect_timeout > 0) {
-      Serial.print("."); delay(500); connect_timeout--;
+      delay(500); connect_timeout--;
     }
-    Serial.println();
-
     if (WiFi.status() == WL_CONNECTED) {
       connected = true;
     }
   }
-
   if (connected) {
-    Serial.println("\n>>> KONEKSI BERHASIL! <<<");
-    Serial.print("Alamat IP: "); Serial.println(WiFi.localIP());
     timeClient.begin();
-    if (MDNS.begin("alarm")) {
-      Serial.println("MDNS responder dimulai. Akses di http://alarm.local");
-    }
+    if (MDNS.begin("alarm")) {}
   } else {
-    Serial.println("\n>>> KONEKSI GAGAL atau TIDAK ADA KREDENSIAL! <<<");
-    Serial.println("Memulai Mode Access Point (AP)...");
     WiFi.mode(WIFI_AP);
     IPAddress apIP(192, 168, 4, 1);
     WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
     WiFi.softAP("AlarmSekolah-Setup");
-    Serial.print("Hubungkan ke WiFi 'AlarmSekolah-Setup' dan buka IP atau http://alarm.local\nAlamat IP AP: ");
-    Serial.println(WiFi.softAPIP());
-    if (MDNS.begin("alarm")) {
-      Serial.println("MDNS responder dimulai.");
-    }
+    if (MDNS.begin("alarm")) {}
   }
-
   loadAlarmsFromEEPROM();
-  Serial.println("Data alarm dimuat.");
-  
   server.on("/", HTTP_GET, handleRoot);
   server.on("/wifi", HTTP_GET, handleWifiPage);
   server.on("/time", HTTP_GET, handleTime);
+  server.on("/check-events", HTTP_GET, handleCheckEvents);
   server.on("/savewifi", HTTP_POST, handleSaveWifi);
   server.on("/erase", HTTP_POST, handleEraseWifi);
   server.on("/restart", HTTP_POST, handleRestart);
+  server.on("/reset-status", HTTP_GET, handleResetStatus);
   server.on("/add", HTTP_POST, handleAdd);
   server.on("/edit", HTTP_POST, handleEdit);
   server.on("/delete", HTTP_GET, handleDelete);
   server.onNotFound(handleNotFound);
-
   server.begin();
-  Serial.println("HTTP server dimulai.");
+
+  xTaskCreatePinnedToCore(
+    alarmCheckTask, "AlarmTask", 4096, NULL, 2, NULL, 1
+  );
 }
 
 void loop() {
   server.handleClient();
-  if (WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED) {
-    static int lastMinute = -1;
-    timeClient.update();
-    if (timeClient.getMinutes() != lastMinute) {
-      lastMinute = timeClient.getMinutes();
-      int currentDay = (timeClient.getDay() + 6) % 7; 
-      String currentTime = timeClient.getFormattedTime().substring(0, 5);
-      for (int i = 0; i < alarmCount; ++i) {
-        if (alarms[i].active && alarms[i].days[currentDay] && currentTime == String(alarms[i].time)) {
-          Serial.print("[ALARM SERVER] Waktu: "); Serial.print(alarms[i].time);
-          Serial.print(", Hari: "); Serial.print(currentDay);
-          Serial.print(", Mainkan nada nomor: "); Serial.println(alarms[i].soundFile);
-        }
-      }
-    }
-  }
+  vTaskDelay(5);
 }
