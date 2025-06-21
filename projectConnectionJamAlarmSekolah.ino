@@ -234,9 +234,11 @@ String buildHtmlPage() {
                     <input type="time" id="rtc_time" name="time" step="1" required>
                 </div>
                 <div style="margin-top: 25px;">
-                    <input type="submit" value="Simpan Waktu ke RTC">
+                    <input type="submit" value="Simpan Waktu Manual">
                 </div>
             </form>
+            <div style="text-align: center; margin: 20px 0 10px 0; font-weight: 500; color: var(--text-color);">ATAU</div>
+            <button type="button" id="syncNtpBtn" class="button button-secondary"><i class="fa-solid fa-cloud-arrow-down"></i> Sync Jam dari Online (NTP)</button>
         </div>
     </div>
     
@@ -342,6 +344,20 @@ String buildHtmlPage() {
       showToast('Mengganti mode ke ' + newMode + '...', 'info');
       fetch('/set-time-mode?use_ntp=' + (isChecked ? '1' : '0')).then(response => { if (response.ok) { setTimeout(() => location.reload(), 1500); } else { showToast('Gagal mengganti mode.', 'error'); } });
   });
+  document.getElementById('syncNtpBtn').addEventListener('click', function() {
+      showToast('Menyinkronkan RTC dengan NTP...', 'info');
+      fetch('/sync-rtc-ntp', { method: 'POST' })
+          .then(response => response.json())
+          .then(data => {
+              if (data.success) {
+                  showToast('Sinkronisasi RTC berhasil!', 'success');
+                  setTimeout(() => location.reload(), 1500);
+              } else {
+                  showToast('NTP sedang tidak tersedia.', 'error');
+              }
+          })
+          .catch(error => { showToast('Error saat sinkronisasi.', 'error'); });
+  });
   document.addEventListener('DOMContentLoaded', function() {
     const params = new URLSearchParams(window.location.search);
     const status = params.get('status');
@@ -361,9 +377,6 @@ String buildHtmlPage() {
     return html;
 }
 
-// =================================================================
-// BUG FIX: Mengembalikan fungsi buildWifiPage yang hilang
-// =================================================================
 String buildWifiPage() {
     WifiCredentials creds;
     loadWifiCredentials(creds);
@@ -513,6 +526,16 @@ void handleSetRTCManual() {
   server.send(302, "text/plain", "Failed");
 }
 
+void handleSyncRtcNtp() {
+  // Waktu NTP dianggap valid jika lebih besar dari 1 Jan 2024 (epoch: 1704067200)
+  if (WiFi.status() == WL_CONNECTED && timeClient.getEpochTime() > 1704067200) {
+    rtc.adjust(DateTime(timeClient.getEpochTime()));
+    server.send(200, "application/json", "{\"success\":true}");
+  } else {
+    server.send(200, "application/json", "{\"success\":false}");
+  }
+}
+
 void handleCheckEvents() {
   xSemaphoreTake(alarmMutex, portMAX_DELAY);
   if (triggeredAlarmTime != "") {
@@ -658,7 +681,10 @@ void alarmCheckTask(void *pvParameters) {
     if (useNTP && WiFi.status() == WL_CONNECTED) { now_epoch = timeClient.getEpochTime(); } 
     else if (!useNTP && !rtc.lostPower()) { now_epoch = rtc.now().unixtime(); }
 
-    if (now_epoch == 0) { vTaskDelay(5000 / portTICK_PERIOD_MS); continue; }
+    if (now_epoch < 1704067200) { // Jika waktu belum valid (sebelum 1 Jan 2024), jangan lakukan apa-apa
+      vTaskDelay(5000 / portTICK_PERIOD_MS); 
+      continue; 
+    }
 
     struct tm* timeinfo = localtime(&now_epoch);
     char currentTime[6];
@@ -730,6 +756,7 @@ void setup() {
   server.on("/date", HTTP_GET, handleDate);
   server.on("/set-time-mode", HTTP_GET, handleSetTimeMode);
   server.on("/set-rtc-manual", HTTP_POST, handleSetRTCManual);
+  server.on("/sync-rtc-ntp", HTTP_POST, handleSyncRtcNtp); // Endpoint baru
   server.on("/check-events", HTTP_GET, handleCheckEvents);
   server.on("/savewifi", HTTP_POST, handleSaveWifi);
   server.on("/erase", HTTP_POST, handleEraseWifi);
